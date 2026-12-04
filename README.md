@@ -77,25 +77,4 @@ The instruction defaults to the task's language. Each attempt is recorded to `vi
 - skills: `grasp(obj, near=, yaw=)` (top-down grasp planned from the object's collision geometry, e.g. a mug rim)
   and `grasp_handle(part, height=)`
 
-**Verified without an LLM**: `examples/ref_*.py` are hand-written programs in the same form the LLM writes,
-run through the same validator and executor:
-- `ref_mug_microwave.py`: libero_10 "put the yellow and white mug in the microwave and close it": succeeds
-- `ref_open_microwave.py`: custom closed-microwave "pick the mug and place it in the microwave": succeeds
-  (move the mug out of the door's swing path, open the door by its handle, place the mug, push it in)
-- `tests/test_libero_loop.py`: the full planner loop with a scripted LLM (a broken attempt, feedback, reset, a fixed attempt)
 
-What those runs showed matters physically, and the LLM has to account for it: the hand can't pass the microwave's
-front face (the top panel is in the way), so the mug is pushed in with a horizontal gripper. A handle grip slips after
-about 75° of swing, so the door is finished by pushing. The arm's wrist sweeps the area in front of the microwave while
-the door is being opened.
-
-Not yet exercised: drawers and other articulated fixtures. `get_joint`/`grasp_handle` are written generically,
-but LIBERO's cabinet handle meshes are visual-only (no collision), so pulling a drawer by its handle may not work.
-
-## Plugging in a real simulator / robot
-Subclass `RobotAPI` and implement methods marked `@primitive`, each with a clear docstring. The docstrings
-*are* the API documentation the LLM sees. Also implement `scene_description()` and, if you want automatic
-success checking, `state()`. Pass `make_env` as a function that returns a **reset** environment.
-On hardware, run `solve()` in sim first and replay the final program, because a failed attempt
-leaves the real world half-changed. `cap/libero_server.py` + `cap/libero_robot.py` show the pattern for a
-simulator that needs its own Python environment.
