@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+video_rollouts/
+tool_library_libero/
+llm_config.json
+gui/gui.log
