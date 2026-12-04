@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Code as Policies · LIBERO</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1d2330; --muted: #667085; --line: #e3e6eb;
+    --accent: #3b5bdb; --accent-ink: #ffffff; --ok: #2f9e44; --bad: #e03131; --warn: #f08c00;
+    --code-bg: #0f1420; --code-ink: #e6e9ef;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .badge.ok { color: var(--ok); border-color: #b2f2bb; background: #ebfbee; }
+  .badge.bad { color: var(--bad); border-color: #ffc9c9; background: #fff5f5; }
+  .badge.busy { color: var(--warn); border-color: #ffe8cc; background: #fff9db; }
+  main { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(420px, 1.6fr) minmax(360px, 1.3fr); gap: 14px; padding: 14px; align-items: start; }
+  @media (max-width: 1250px) { main { grid-template-columns: 1fr; } }
+  section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; font-weight: 650; }
+  h3 { font-size: 13px; margin: 4px 0 0; }
+  label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
+  select, input[type=text], input[type=password], textarea {
+    width: 100%; font: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink);
+  }
+  textarea { resize: vertical; }
+  textarea.code, pre.code {
+    font: 12.5px/1.5 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; background: var(--code-bg); color: var(--code-ink);
+    border-color: var(--code-bg); tab-size: 4; white-space: pre; overflow: auto;
+  }
+  pre.code { padding: 9px; border-radius: 7px; margin: 0; max-height: 300px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row > * { flex: 0 0 auto; }
+  .grow { flex: 1 1 auto !important; }
+  button { font: inherit; padding: 7px 13px; border-radius: 7px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #c5cad3; background: #f8f9fb; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: #364fc7; }
+  button.go { background: var(--ok); color: #fff; border-color: var(--ok); }
+  button.go:hover:not(:disabled) { background: #2b8a3e; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  .scene { font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; background: #f8f9fb; border: 1px solid var(--line); border-radius: 7px; padding: 8px; max-height: 230px; overflow: auto; margin: 0; }
+  .muted { color: var(--muted); }
+  .plan { white-space: pre-wrap; background: #f8f9fb; border: 1px solid var(--line); border-radius: 7px; padding: 8px; margin: 0; }
+  details.tool { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; }
+  details.tool summary { cursor: pointer; display: flex; gap: 8px; align-items: center; }
+  details.tool summary .name { font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: 600; }
+  details.tool summary .desc { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  details.tool textarea { margin-top: 6px; }
+  #log { height: 260px; overflow: auto; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; background: var(--code-bg); color: #c8cdd8; border-radius: 7px; padding: 8px; white-space: pre-wrap; margin: 0; }
+  #log .ok { color: #8ce99a; } #log .bad { color: #ffa8a8; } #log .hl { color: #91a7ff; }
+  video { width: 100%; border-radius: 8px; background: #000; }
+  .result { border-radius: 8px; padding: 10px; border: 1px solid var(--line); }
+  .result.ok { background: #ebfbee; border-color: #b2f2bb; }
+  .result.bad { background: #fff5f5; border-color: #ffc9c9; }
+  .result .title { font-weight: 650; }
+  .goal { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .err { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; margin: 6px 0 0; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); font-style: italic; padding: 10px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Code as Policies</h1>
+  <span class="spacer"></span>
+  <span id="simBadge" class="badge">simulator: not loaded</span>
+  <span id="keyBadge" class="badge">API key: ?</span>
+  <span id="jobBadge" class="badge">idle</span>
+</header>
+
+<main>
+  <!-- ============ left: task + prompt ============ -->
+  <section class="panel">
+    <h2>1 · Task</h2>
+    <div>
+      <label for="task">LIBERO scene (BDDL file)</label>
+      <select id="task"></select>
+    </div>
+    <div class="row">
+      <button id="loadBtn" class="primary">Load scene</button>
+      <span class="hint" id="loadHint">Starts the simulator (~20 s).</span>
+    </div>
+    <div>
+      <label>What the model sees about the scene</label>
+      <pre class="scene" id="scene"><span class="muted">Load a scene to see objects, fixtures and regions.</span></pre>
+    </div>
+
+    <h2 style="margin-top:6px">2 · Prompt</h2>
+    <div>
+      <label for="instruction">Instruction</label>
+      <textarea id="instruction" rows="3" placeholder="e.g. pick the mug and place it in the microwave"></textarea>
+      <div class="hint">Leave empty to use the task's own instruction.</div>
+    </div>
+    <div class="row">
+      <div><label for="backend">Model</label>
+        <select id="backend">
+          <option value="qwen" {% if default_backend == 'qwen' %}selected{% endif %}>{{ qwen_model }} (lab GPU)</option>
+          <option value="claude" {% if default_backend == 'claude' %}selected{% endif %}>{{ model }}</option>
+        </select>
+      </div>
+      <div id="thinkingBox"><label for="thinking">Thinking</label>
+        <label class="hint" style="display:flex;gap:4px;align-items:center;margin-top:6px"><input id="thinking" type="checkbox"> on (slower)</label>
+      </div>
+      <div id="effortBox"><label for="effort">Effort</label>
+        <select id="effort"><option>low</option><option selected>medium</option><option>high</option><option>xhigh</option><option>max</option></select>
+      </div>
+    </div>
+    <div class="row">
+      <div class="grow"><button id="genBtn" class="primary" style="width:100%">Generate program</button></div>
+    </div>
+    <details id="keyDetails">
+      <summary class="hint" style="cursor:pointer">Anthropic API key (Claude only)</summary>
+      <div style="margin-top:6px">
+        <label for="apiKey">Anthropic API key (kept in this server's memory only; overrides ANTHROPIC_API_KEY)</label>
+        <div class="row"><input id="apiKey" type="password" class="grow" autocomplete="off" placeholder="sk-ant-..."><button id="keyBtn" class="small">Use</button></div>
+      </div>
+    </details>
+
+    <h2 style="margin-top:6px">Tool library</h2>
+    <div class="hint">Tools saved here are offered to the model in every prompt.</div>
+    <div id="library"></div>
+    <div class="row">
+      <button id="seedBtn" class="small">Add verified reference tools</button>
+      <button id="exampleBtn" class="small">Load example program (no LLM)</button>
+    </div>
+  </section>
+
+  <!-- ============ center: program ============ -->
+  <section class="panel">
+    <div class="row"><h2 class="grow">3 · Program</h2><span id="turns" class="hint"></span>
+      <button id="clearBtn" class="small" title="clear the plan, program, result and conversation, and reset the scene">Clear &amp; start over</button></div>
+    <div>
+      <label>Plan</label>
+      <pre class="plan" id="plan"><span class="muted">Generate a program to see the model's plan.</span></pre>
+    </div>
+    <div>
+      <div class="row"><label class="grow" style="margin:0">New tools (editable)</label><button id="saveToolsBtn" class="small" disabled>Save these tools to library</button></div>
+      <div id="tools" style="display:flex;flex-direction:column;gap:6px;margin-top:4px"><div class="empty">none</div></div>
+    </div>
+    <div>
+      <label for="program">Program (editable — runs with the primitives, library tools and the tools above)</label>
+      <textarea id="program" class="code" rows="22" spellcheck="false"></textarea>
+    </div>
+    <div class="row">
+      <button id="runBtn" class="go">▶ Run in LIBERO &amp; record video</button>
+    </div>
+  </section>
+
+  <!-- ============ right: run ============ -->
+  <section class="panel">
+    <h2>4 · Run</h2>
+    <div id="result"><div class="empty">No run yet.</div></div>
+    <div id="videoWrap" style="display:none">
+      <label>Video (agent view | wrist view)</label>
+      <video id="video" controls playsinline></video>
+      <div class="row"><a id="videoLink" class="hint" href="#" download>download mp4</a></div>
+    </div>
+    <div id="fixWrap" style="display:none">
+      <label for="fixNote">Ask the model to fix it (sends the code that ran and the error)</label>
+      <textarea id="fixNote" rows="2" placeholder="optional note, e.g. 'the door hits the mug — move it first'"></textarea>
+      <div class="row" style="margin-top:6px"><button id="fixBtn" class="primary">Ask the model to fix</button></div>
+    </div>
+    <div>
+      <label>Log</label>
+      <pre id="log"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let logSince = 0, jobId = null, lastJobState = null, tasks = [];
+
+function esc(s) { return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { appendLog(`! ${j.error || r.status}`, 'bad'); throw new Error(j.error || r.status); }
+  return j;
+}
+
+function appendLog(line, cls) {
+  const el = $('log');
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+  let c = cls;
+  if (!c) {
+    if (/^SUCCESS|-> holding [a-z]|ok at/.test(line)) c = 'ok';
+    else if (/FAILED|Error|PrimitiveError|stopped/.test(line)) c = 'bad';
+    else if (/^(asking|got a program|starting|ready|resetting)/.test(line)) c = 'hl';
+  }
+  el.insertAdjacentHTML('beforeend', `<span class="${c || ''}">${esc(line.replace(/^\s*\[libero\]\s*/, '  '))}</span>\n`);
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+// ---------------------------------------------------------------- tasks
+async function loadTasks() {
+  tasks = await api('/api/tasks');
+  const sel = $('task');
+  let group = null, og = null;
+  for (const t of tasks) {
+    if (t.group !== group) { og = document.createElement('optgroup'); og.label = group = t.group; sel.appendChild(og); }
+    const o = document.createElement('option'); o.value = t.path; o.textContent = t.name; og.appendChild(o);
+  }
+  const pref = tasks.find(t => t.name.includes('pick_the_mug_and_place_it_in_the_microwave'));
+  if (pref) sel.value = pref.path;
+}
+
+// ---------------------------------------------------------------- program editor
+function toolCard(t) {
+  const d = document.createElement('details');
+  d.className = 'tool';
+  d.innerHTML = `<summary><span class="name">${esc(t.name)}</span><span class="desc grow">${esc(t.description || '')}</span>
+      <button class="small rm" title="remove this tool">✕</button></summary>
+    <textarea class="code" rows="${Math.min(28, t.code.split('\n').length + 1)}" spellcheck="false"></textarea>`;
+  d.querySelector('textarea').value = t.code;
+  d.dataset.name = t.name; d.dataset.description = t.description || '';
+  d.querySelector('.rm').onclick = (e) => { e.preventDefault(); d.remove(); refreshTools(); };
+  return d;
+}
+function refreshTools() {
+  const n = $('tools').querySelectorAll('details.tool').length;
+  if (!n) $('tools').innerHTML = '<div class="empty">none</div>';
+  $('saveToolsBtn').disabled = !n;
+}
+function setProgram(a) {
+  $('plan').textContent = a.plan || '';
+  $('tools').innerHTML = '';
+  for (const t of a.tools) $('tools').appendChild(toolCard(t));
+  refreshTools();
+  $('program').value = a.program;
+}
+function currentTools() {
+  return [...$('tools').querySelectorAll('details.tool')].map(d => {
+    const code = d.querySelector('textarea').value;
+    const m = code.match(/^\s*def\s+([A-Za-z_]\w*)/m);
+    return {name: m ? m[1] : d.dataset.name, description: d.dataset.description, code};
+  });
+}
+// tab key inserts 4 spaces in code areas
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && e.target.classList && e.target.classList.contains('code')) {
+    e.preventDefault();
+    const t = e.target, s = t.selectionStart;
+    t.setRangeText('    ', s, t.selectionEnd, 'end');
+  }
+});
+
+// ---------------------------------------------------------------- library
+async function loadLibrary() {
+  const lib = await api('/api/library');
+  const el = $('library');
+  if (!lib.length) { el.innerHTML = '<div class="empty">empty</div>'; return; }
+  el.innerHTML = '';
+  for (const t of lib) {
+    const d = document.createElement('details');
+    d.className = 'tool';
+    d.innerHTML = `<summary><span class="name">${esc(t.name)}</span><span class="desc grow">${esc(t.description)}</span>
+      <button class="small del" title="delete from library">✕</button></summary><pre class="code">${esc(t.code)}</pre>`;
+    d.querySelector('.del').onclick = async (e) => {
+      e.preventDefault();
+      if (!confirm(`Delete tool '${t.name}' from the library?`)) return;
+      await api('/api/library/delete', {name: t.name}); loadLibrary();
+    };
+    el.appendChild(d);
+  }
+}
+
+// ---------------------------------------------------------------- status polling
+function renderResult(run) {
+  if (!run) return;
+  const ok = !run.error;
+  const goals = Object.entries(run.state.goal || {}).map(([k, v]) => `<div class="goal">${v ? '✅' : '❌'} ${esc(k)}</div>`).join('');
+  $('result').innerHTML = `<div class="result ${ok ? 'ok' : 'bad'}">
+      <div class="title">${ok ? 'Task accomplished' : 'Run failed'}</div>
+      <div class="hint">${run.seconds}s wall clock · ${run.sim_steps} sim steps (${(run.sim_steps / 20).toFixed(1)} s robot time)</div>
+      <div style="margin-top:6px">${goals}</div>
+      ${ok ? '' : `<pre class="err">${esc(run.error)}</pre>`}</div>`;
+  if (run.video) {
+    $('videoWrap').style.display = '';
+    const src = run.video + '?t=' + Date.now();
+    if (!$('video').src.includes(run.video)) { $('video').src = src; }
+    $('videoLink').href = run.video;
+  }
+  $('fixWrap').style.display = ok ? 'none' : '';
+}
+
+async function poll() {
+  let st;
+  try { st = await api(`/api/status?since=${logSince}`); } catch { setTimeout(poll, 2000); return; }
+  const j = st.job;
+  if (j.id !== jobId) { jobId = j.id; logSince = 0; if (j.kind) { $('log').innerHTML = ''; appendLog(`── ${j.kind} ──`, 'hl'); } st = await api(`/api/status?since=0`); }
+  for (const line of st.job.log) appendLog(line);
+  logSince = st.job.log_len;
+
+  const busy = j.state === 'running';
+  $('jobBadge').className = 'badge ' + (busy ? 'busy' : j.state === 'error' ? 'bad' : '');
+  $('jobBadge').textContent = busy ? `${j.kind}… ${Math.round(Date.now() / 1000 - j.started)}s` : (j.state === 'error' ? `${j.kind} failed` : 'idle');
+  $('simBadge').className = 'badge ' + (st.loaded ? 'ok' : '');
+  $('simBadge').textContent = st.loaded ? 'simulator: ' + st.bddl.split('/').pop().replace('.bddl', '').slice(0, 48) : 'simulator: not loaded';
+  $('keyBadge').className = 'badge ' + (st.has_key && !st.key_rejected ? '' : 'bad');
+  $('keyBadge').textContent = !st.has_key ? 'API key: none'
+    : st.key_rejected ? `API key rejected (${st.key_source})` : `API key: ${st.key_source}`;
+  const claude = $('backend').value === 'claude';
+  $('keyBadge').style.display = claude ? '' : 'none';
+  if (claude && (st.key_rejected || !st.has_key)) $('keyDetails').open = true;
+
+  for (const b of ['loadBtn', 'seedBtn', 'exampleBtn', 'clearBtn']) $(b).disabled = busy;
+  $('genBtn').disabled = busy || !st.loaded;
+  $('runBtn').disabled = busy || !st.loaded;
+  $('fixBtn').disabled = busy || !st.turns;
+  $('turns').textContent = st.turns ? `conversation: ${st.turns} model response(s)` : '';
+
+  if (st.loaded) {
+    if ($('scene').dataset.bddl !== st.bddl) {
+      $('scene').textContent = st.scene; $('scene').dataset.bddl = st.bddl;
+      $('instruction').placeholder = st.language;
+    }
+  }
+  if (lastJobState === null) {  // first poll after (re)loading the page: restore what the server has
+    if (j.state === 'error') appendLog(`! ${j.error}`, 'bad');
+    if (st.attempt && !$('program').value) setProgram(st.attempt);
+    if (st.last_run) renderResult(st.last_run);
+  }
+  if (lastJobState === 'running' && !busy) {
+    if (j.state === 'error') appendLog(`! ${j.error}`, 'bad');
+    if ((j.kind === 'generate' || j.kind === 'fix') && st.attempt && j.state === 'done') setProgram(st.attempt);
+    if (j.kind === 'run') { renderResult(st.last_run); loadLibrary(); }
+  }
+  lastJobState = j.state;
+  setTimeout(poll, busy ? 700 : 2000);
+}
+
+// ---------------------------------------------------------------- actions
+function clearPage() {
+  $('plan').innerHTML = '<span class="muted">Generate a program to see the model\'s plan.</span>';
+  $('tools').innerHTML = ''; refreshTools();
+  $('program').value = '';
+  $('instruction').value = '';
+  $('fixNote').value = '';
+  $('result').innerHTML = '<div class="empty">No run yet.</div>';
+  $('fixWrap').style.display = 'none';
+  $('videoWrap').style.display = 'none';
+  $('video').removeAttribute('src'); $('video').load();
+}
+$('clearBtn').onclick = async () => {
+  try { await api('/api/clear', {}); } catch { return; }  // api() already logged the error
+  clearPage();
+  $('instruction').focus();
+};
+$('loadBtn').onclick = () => api('/api/load', {bddl: $('task').value});
+const llmOpts = () => ({backend: $('backend').value, effort: $('effort').value, thinking: $('thinking').checked});
+const showBackend = () => {
+  const claude = $('backend').value === 'claude';
+  $('effortBox').style.display = claude ? '' : 'none';
+  $('thinkingBox').style.display = claude ? 'none' : '';
+  $('keyDetails').style.display = claude ? '' : 'none';
+  $('keyBadge').style.display = claude ? '' : 'none';
+};
+$('backend').onchange = showBackend; showBackend();
+$('genBtn').onclick = () => api('/api/generate', {instruction: $('instruction').value, ...llmOpts()});
+$('runBtn').onclick = () => {
+  if (!$('program').value.trim()) { appendLog('! the program is empty', 'bad'); return; }
+  api('/api/run', {program: $('program').value, tools: currentTools()});
+};
+$('fixBtn').onclick = () => api('/api/fix', {...llmOpts(), note: $('fixNote').value});
+$('keyBtn').onclick = async () => { await api('/api/key', {api_key: $('apiKey').value}); $('apiKey').value = ''; appendLog('API key set for this session', 'hl'); };
+$('seedBtn').onclick = async () => { const r = await api('/api/library/seed', {}); appendLog('added to library: ' + r.saved.join(', '), 'hl'); loadLibrary(); };
+$('saveToolsBtn').onclick = async () => { const r = await api('/api/library/save', {tools: currentTools()}); appendLog('saved to library: ' + r.saved.join(', '), 'hl'); loadLibrary(); };
+$('exampleBtn').onclick = async () => {
+  const ex = await api('/api/example');
+  setProgram(ex);
+  if ($('task').value !== ex.bddl) { $('task').value = ex.bddl; }
+  const st = await api('/api/status');
+  if (st.bddl !== ex.bddl) { appendLog('example is for the closed-microwave scene: loading it', 'hl'); api('/api/load', {bddl: ex.bddl}); }
+};
+
+loadTasks().then(loadLibrary).then(poll);
+</script>
+</body>
+</html>
