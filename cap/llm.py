@@ -32,12 +32,43 @@ def load_config() -> dict:
     return cfg
 
 
+# Message content is a string or a list of parts. Besides backend-native blocks, the planner uses two neutral
+# parts that each backend converts: {"type": "text", "text": ...} and
+# {"type": "image", "png": <base64>, "width": w, "height": h, "caption": ...}.
+
+def image_part(png_b64: str, width: int, height: int, caption: str = "", smaller: list | None = None) -> dict:
+    """smaller: optional fallbacks [{png, width, height}], largest first, used when context is tight."""
+    return {"type": "image", "png": png_b64, "width": width, "height": height, "caption": caption,
+            "smaller": smaller or []}
+
+
 def _text(content) -> str:
-    """Message content as plain text (Claude replies are lists of content blocks; keep only their text)."""
+    """Message content as plain text (Claude replies are lists of content blocks; keep only their text;
+    images become a short placeholder)."""
     if isinstance(content, str):
         return content
-    parts = [getattr(b, "text", None) or (b.get("text") if isinstance(b, dict) else None) for b in content]
+    parts = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "image":
+            parts.append("[image omitted to save context: " + (b.get("caption") or "keyframes") + "]")
+        else:
+            parts.append(getattr(b, "text", None) or (b.get("text") if isinstance(b, dict) else None))
     return "\n".join(p for p in parts if p)
+
+
+def _has_image(content) -> bool:
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "image" for b in content)
+
+
+def _to_claude(messages):
+    out = []
+    for m in messages:
+        c = m["content"]
+        if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") in ("image", "text") for b in c):
+            c = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b["png"]}}
+                 if isinstance(b, dict) and b.get("type") == "image" else b for b in c]
+        out.append({"role": m["role"], "content": c})
+    return out
 
 
 class LLMError(RuntimeError):
@@ -63,7 +94,7 @@ class ClaudeLLM:
             model=self.model,
             max_tokens=16000,
             system=system,
-            messages=messages,
+            messages=_to_claude(messages),
             thinking={"type": "adaptive"},
             output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
             # On a safety-classifier decline, the API re-runs the request on a fallback model.
@@ -118,18 +149,47 @@ class OpenAICompatLLM:
         except Exception:  # noqa: BLE001 - fall back to a conservative estimate
             return sum(len(str(m["content"])) for m in msgs) // 3 + 20 * len(msgs)
 
+    @staticmethod
+    def _image_tokens(img):
+        # Qwen-VL: ~one token per 32x32 pixels (measured: a 512x256 image costs ~152 tokens incl. markers).
+        return int(img["width"] * img["height"] / 1024 * 1.1) + 32
+
     def _fit(self, system, messages):
+        """Returns (messages for the API, prompt tokens, room for the answer). Only the newest message keeps its
+        image (the server accepts one per prompt). The image is sent at the largest size that still leaves room
+        for a full answer (about as long as the previous one), or dropped."""
+        self.last_note = None
+        image = messages[-1]["content"] if messages and _has_image(messages[-1]["content"]) else None
         msgs = [{"role": "system", "content": system}] + [
             {"role": m["role"], "content": _text(m["content"])} for m in messages]
+        img = next((b for b in image if b.get("type") == "image"), None) if image else None
+        variants = ([img] + list(img.get("smaller", []))) if img else []
+        # Room the answer needs: a rewrite of the previous answer, plus some slack.
+        prev = next((m for m in reversed(msgs) if m["role"] == "assistant"), None)
+        # (Revisions list only changed tools, so assume about 60% of the previous answer.)
+        need = max(1500, int(self._count([prev]) * 0.6) + 300) if prev else 1500
         # Drop older attempt/feedback pairs (keep the first user prompt and the latest exchange).
-        while len(msgs) > 4 and self._count(msgs) > self.max_len - 2500:
+        smallest = self._image_tokens(variants[-1]) if variants else 0
+        while len(msgs) > 4 and self._count(msgs) + smallest > self.max_len - max(2500, need):
             del msgs[2:4]
-        n = self._count(msgs)
+        n_text = self._count(msgs)
+        chosen = next((v for v in variants if self.max_len - n_text - self._image_tokens(v) - 32 >= need), None)
+        if img is not None and chosen is None:
+            self.last_note = (f"keyframe image dropped: with it the answer would have under {need} tokens "
+                              f"(prompt text is {n_text} of {self.max_len})")
+            image = None
+        elif img is not None and chosen is not img:
+            self.last_note = f"keyframe image sent at reduced size ({chosen['width']}x{chosen['height']}) to fit"
+        n = n_text + (self._image_tokens(chosen) if image is not None else 0)
         room = self.max_len - n - 32
         if room < 1500:
             raise LLMError(f"the prompt is {n} tokens; with the {self.max_len}-token context of {self.model} that "
                            f"leaves only {room} for the answer. Delete unused tools from the library or shorten the "
                            f"instruction.")
+        if image is not None:
+            msgs[-1]["content"] = [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + chosen["png"]}}
+                if b.get("type") == "image" else {"type": "text", "text": b["text"]} for b in image]
         return msgs, n, room
 
     def ask(self, system, messages, schema):

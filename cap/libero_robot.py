@@ -22,6 +22,11 @@ SERVER = Path(__file__).with_name("libero_server.py")
 AUTHKEY = b"cap-libero"
 
 
+class EpisodeOver(BaseException):
+    """Experiment harness: the episode ended (step budget, task success or wall-clock deadline). A BaseException
+    so that `except Exception` / `except PrimitiveError` in generated programs does not swallow it."""
+
+
 def _to_wire(x):
     if isinstance(x, Pose):
         return {"__pose__": [x.x, x.y, x.z]}
@@ -88,13 +93,19 @@ class LiberoRobot(RobotAPI):
         self.language = self._call("language")
 
     # -- RPC ----------------------------------------------------------------------
+    deadline: float | None = None  # experiment harness: wall-clock limit (time.time()) for primitive calls
+
     def _call(self, name, *args, **kwargs):
+        if self.deadline is not None and name in self.__dict__.get("_prims", {}) and time.time() > self.deadline:
+            raise EpisodeOver("wall_clock")
         self.conn.send_bytes(json.dumps({"name": name, "args": _to_wire(list(args)),
                                          "kwargs": _to_wire(kwargs)}).encode())
         resp = json.loads(self.conn.recv_bytes())
         if "error" in resp:
             if resp["error"] == "PrimitiveError":
                 raise PrimitiveError(resp["message"])
+            if resp["error"] == "EpisodeOver":
+                raise EpisodeOver(resp["message"])
             raise RuntimeError(f"{resp['error']}: {resp['message']}")
         return _from_wire(resp["ok"])
 
@@ -122,6 +133,11 @@ class LiberoRobot(RobotAPI):
         """Restore the initial scene; with record=True also starts a new video file (if recording)."""
         self._call("reset", record=record)
         return self
+
+    def keyframes(self, max_frames: int = 8, scale: float = 1.0, path: str | None = None) -> dict | None:
+        """Captioned keyframes of the program run since the last reset, tiled into one PNG (base64 in 'png').
+        Saved as episode_NNN_keyframes.png next to the video unless `path` is given."""
+        return self._call("keyframes", max_frames=max_frames, scale=scale, path=path)
 
     def close_video(self) -> str | None:
         return self._call("close_video")

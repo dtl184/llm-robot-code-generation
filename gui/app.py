@@ -27,7 +27,7 @@ from flask import Flask, abort, jsonify, render_template, request, send_file  # 
 
 from cap.library import ComposedTool, ToolLibrary  # noqa: E402
 from cap.llm import LLMError, load_config, make_llm  # noqa: E402
-from cap.planner import MODEL, Attempt, Planner  # noqa: E402
+from cap.planner import GOAL_NOT_MET, KEEP_NOTE, MODEL, Attempt, Planner, merge_tools  # noqa: E402
 
 LIBERO_X_ROOT = Path(os.environ.get("LIBERO_X_ROOT", Path.home() / "libero_x_eval/LIBERO-X"))
 VIDEO_ROOT = ROOT / "video_rollouts" / "gui"
@@ -65,7 +65,11 @@ class Session:
         self.messages: list = []     # Claude conversation for the current instruction
         self.attempt: Attempt | None = None
         self.last_run: dict | None = None
+        self.last_frames: dict | None = None    # keyframes of the last failed run (sent with "fix")
         self._llms = {}
+        self.attempt_rev = 0         # bumped whenever self.attempt / self.last_run change, so the page can
+        self.run_rev = 0             # refresh the program and video in the middle of a long (auto) job
+        self.auto = {"active": False, "iteration": 0, "max": 0, "verdicts": [], "stop": False, "result": None}
         self.job = {"id": 0, "kind": None, "state": "idle", "log": [], "error": None, "started": None}
 
     # -- job plumbing -----------------------------------------------------------
@@ -148,36 +152,77 @@ class Session:
         if planner.llm.name == "claude":
             self.key_rejected = False
         self.messages.append(reply)
+        if getattr(planner.llm, "last_note", None):
+            self.log(planner.llm.last_note)
         usage = getattr(planner.llm, "last_usage", None)
         if usage:
             self.log(f"tokens: {usage['prompt']} prompt + {usage['completion']} answer")
-        self.attempt = Attempt(plan=data["plan"], program=data["program"],
-                               new_tools=[ComposedTool(created_for=self.instruction, **t) for t in data["new_tools"]])
-        self.log(f"got a program with {len(self.attempt.new_tools)} new tool(s) in {time.time() - t0:.0f} s")
+        new = [ComposedTool(created_for=self.instruction, **t) for t in data["new_tools"]]
+        carry = getattr(self, "_carry", None) or []  # a revision lists only changed tools: keep the others
+        kept = [t.name for t in carry if t.name not in {x.name for x in new}]
+        self.attempt = Attempt(plan=data["plan"], program=data["program"], new_tools=merge_tools(carry, new))
+        self.attempt_rev += 1
+        self._carry = None
+        self.log(f"got a program with {len(new)} new or changed tool(s) in {time.time() - t0:.0f} s"
+                 + (f"; kept unchanged: {', '.join(kept)}" if kept else ""))
 
     def generate(self, instruction, opts):
         self.instruction = instruction
         planner = self.planner(opts)
         self.messages = [{"role": "user", "content": planner._user_prompt(self.robot, instruction)}]
-        self.last_run = None
+        self.last_run, self._carry = None, None
         self._ask(planner)
 
-    def fix(self, opts, note):
+    def fix(self, opts, note, label="Request from the operator"):
         run = self.last_run
-        ran_tools = "\n\n".join(t["code"] for t in run["tools"]) or "(none)"
-        msg = (f"I ran the following (it may include my edits to your response).\n\nNEW TOOLS:\n{ran_tools}\n\n"
-               f"PROGRAM:\n{run['program']}\n\nIt failed:\n{run['error']}\n\n")
+        unchanged = self._ran_unchanged(run)
+        if not self.messages:  # e.g. the example program was run: start a conversation from the code that ran
+            self.instruction = getattr(self, "instruction", "") or self.language
+            planner = self.planner(opts)
+            self.messages = [
+                {"role": "user", "content": planner._user_prompt(self.robot, self.instruction)},
+                {"role": "assistant", "content": json.dumps({"plan": "", "program": run["program"], "new_tools": [
+                    {"name": t["name"], "description": t.get("description", ""), "code": t["code"]}
+                    for t in run["tools"]]})}]
+            unchanged = True
+        outcome = (f"It failed:\n{run['error']}" if run["error"] else
+                   f"It ran without error and the task check passed (goal: {run['state'].get('goal')}).")
+        if unchanged:  # the code is already in the conversation: don't spend context repeating it
+            msg = f"I ran your last response unchanged. {outcome}\n\n"
+        else:
+            ran_tools = "\n\n".join(t["code"] for t in run["tools"]) or "(none)"
+            msg = (f"I ran the following (your last response with my edits).\n\nNEW TOOLS:\n{ran_tools}\n\n"
+                   f"PROGRAM:\n{run['program']}\n\n{outcome}\n\n")
         if note:
-            msg += f"Note from the operator: {note}\n\n"
-        msg += "The robot has been reset to the initial scene. Return a corrected full response."
-        self.messages.append({"role": "user", "content": msg})
+            msg += f"{label}: {note}\n\n"
+        msg += ("The robot has been reset to the initial scene. Return a corrected response. " if run["error"] else
+                "The robot has been reset to the initial scene. Return a revised response that does what the "
+                "operator asks. " if label.startswith("Request from the operator") else
+                "The robot has been reset to the initial scene. Return a revised response that addresses the "
+                "feedback. ") + KEEP_NOTE
+        self._carry = [ComposedTool(t["name"], t["code"], t.get("description", ""), self.instruction)
+                       for t in run["tools"]]
+        frames = self.last_frames if opts.get("vision", True) else None
+        if frames:
+            self.log(f"attaching {len(frames['captions'])} keyframes of the run")
+        self.messages.append({"role": "user", "content": Planner.feedback(msg, frames)})
         self.last_run = None
         self._ask(self.planner(opts))
 
+    def _ran_unchanged(self, run):
+        """True if what ran is exactly the model's last version (self.attempt, with carried-over tools)."""
+        if not self.messages or self.attempt is None:
+            return False
+        norm = lambda s: (s or "").strip()  # noqa: E731
+        return (norm(self.attempt.program) == norm(run["program"]) and
+                sorted((t.name, norm(t.code)) for t in self.attempt.new_tools) ==
+                sorted((t["name"], norm(t["code"])) for t in run["tools"]))
+
     def clear(self):
         """Forget the conversation, program and last run, and put the scene back to its initial state."""
-        self.messages, self.attempt, self.last_run = [], None, None
+        self.messages, self.attempt, self.last_run, self.last_frames = [], None, None, None
         self.instruction = ""
+        self.auto = {"active": False, "iteration": 0, "max": 0, "verdicts": [], "stop": False, "result": None}
         if self.robot is not None:
             self.log("resetting the scene ...")
             self.robot.reset(record=False)
@@ -195,9 +240,83 @@ class Session:
         error = planner._try(self.robot, attempt, lambda env: env.state()["success"])
         state = self.robot.state()
         video = self.robot.close_video()
+        self.last_frames = planner.keyframes(self.robot)  # sent with "fix"; not shown in the page
         self.last_run = {"program": program, "tools": tools, "error": error, "state": state,
-                         "video": video, "seconds": round(time.time() - t0, 1), "sim_steps": state.get("steps")}
+                         "video": video, "seconds": round(time.time() - t0, 1), "sim_steps": state.get("steps"),
+                         "keyframes": None if not self.last_frames else self.last_frames.get("path")}
+        self.run_rev += 1
         self.log("SUCCESS" if error is None else f"FAILED:\n{error}")
+
+    # -- auto-improve loop ---------------------------------------------------------------
+    def judge(self, opts):
+        """Ask the LLM, as a reviewer in a fresh conversation, whether the last run satisfied the instruction."""
+        run = self.last_run
+        instruction = getattr(self, "instruction", "") or self.language
+        st = run["state"]
+        same_task = instruction.strip().rstrip(".").lower() == (self.language or "").strip().rstrip(".").lower()
+        outcome = ("The program raised an error:\n" + run["error"]) if run["error"] and \
+            not run["error"].startswith(GOAL_NOT_MET) else "The program ran to completion without error."
+        outcome += (f"\nThe simulator's automatic goal check for the scene's built-in task "
+                    f"({self.language!r}, goal {st.get('goal')}) {'PASSED' if st.get('success') else 'FAILED'}. "
+                    + ("This is the same task as the instruction." if same_task else
+                       "The instruction may differ from that built-in task, so judge the instruction itself.")
+                    + f"\nFinal state: {json.dumps({k: v for k, v in st.items() if k not in ('steps',)})[:3000]}")
+        frames = self.last_frames if opts.get("vision", True) else None
+        planner = self.planner(opts)
+        self.log(f"asking {planner.llm.label} to judge the run" + (" (with keyframes)" if frames else "") + " ...")
+        return planner.judge(instruction, run["program"], run["tools"], outcome, frames)
+
+    def auto_improve(self, instruction, opts, max_iters):
+        """Generate from the prompt, then run -> judge -> fix until the judge is satisfied (or a limit/stop)."""
+        self.auto = {"active": True, "iteration": 0, "max": max_iters, "verdicts": [], "stop": False,
+                     "result": None}
+        try:
+            self.generate(instruction, opts)
+            for i in range(1, max_iters + 1):
+                if self.auto["stop"]:
+                    self.auto["result"] = "stopped"
+                    break
+                self.auto["iteration"] = i
+                self.log(f"=== auto-improve: run {i}/{max_iters} ===")
+                a = self.attempt
+                self.run(a.program, [{"name": t.name, "description": t.description, "code": t.code}
+                                     for t in a.new_tools])
+                run, verdict = self.last_run, None
+                crashed = run["error"] is not None and not run["error"].startswith(GOAL_NOT_MET)
+                same_task = (instruction or self.language).strip().rstrip(".").lower() == \
+                    (self.language or "").strip().rstrip(".").lower()
+                if crashed:
+                    verdict = {"satisfied": False, "reason": "the program raised an error", "feedback": "",
+                               "error": run["error"]}
+                elif run["error"] and same_task:
+                    verdict = {"satisfied": False, "reason": "the task's goal check failed", "feedback": "",
+                               "error": run["error"]}
+                else:
+                    if self.auto["stop"]:
+                        self.auto["result"] = "stopped"
+                        break
+                    verdict = self.judge(opts)
+                self.auto["verdicts"].append({"iteration": i, "video": run.get("video"), **verdict})
+                self.log(("JUDGE: satisfied - " if verdict["satisfied"] else "JUDGE: not satisfied - ")
+                         + verdict["reason"])
+                if verdict["satisfied"]:
+                    self.auto["result"] = "satisfied"
+                    break
+                if i == max_iters:
+                    self.auto["result"] = "limit"
+                    break
+                if self.auto["stop"]:
+                    self.auto["result"] = "stopped"
+                    break
+                note = verdict["feedback"] or ("" if run["error"] else verdict["reason"])
+                self.fix(opts, note, label="Reviewer feedback (the run did not satisfy the instruction)")
+            self.log({"satisfied": "auto-improve: the judge is satisfied",
+                      "limit": f"auto-improve: stopped after {max_iters} runs without satisfying the judge",
+                      "stopped": "auto-improve: stopped by the operator"}.get(self.auto["result"], ""))
+        finally:
+            self.auto["active"] = False
+            if self.auto["result"] is None:
+                self.auto["result"] = "error"
 
 
 S = Session()
@@ -236,17 +355,25 @@ def api_status():
         "attempt": None if a is None else {"plan": a.plan, "program": a.program,
                                            "tools": [{"name": t.name, "description": t.description, "code": t.code}
                                                      for t in a.new_tools]},
+        "attempt_rev": S.attempt_rev, "run_rev": S.run_rev,
+        "auto": {**{k: v for k, v in S.auto.items() if k != "verdicts"},
+                 "verdicts": [{**{k: v for k, v in d.items() if k != "video"},
+                               "video": None if not d.get("video") else
+                               "/video/" + str(Path(d["video"]).relative_to(VIDEO_ROOT))}
+                              for d in S.auto["verdicts"]]},
         "turns": sum(1 for m in S.messages if m["role"] == "assistant"),
         "last_run": None if S.last_run is None else {
-            **{k: v for k, v in S.last_run.items() if k not in ("tools", "program")},
+            **{k: v for k, v in S.last_run.items() if k not in ("tools", "program", "keyframes")},
             "video": None if not S.last_run.get("video") else
-            "/video/" + str(Path(S.last_run["video"]).relative_to(VIDEO_ROOT))},
+            "/video/" + str(Path(S.last_run["video"]).relative_to(VIDEO_ROOT)),
+            "keyframes": None if not S.last_run.get("keyframes") else
+            "/video/" + str(Path(S.last_run["keyframes"]).relative_to(VIDEO_ROOT))},
     })
 
 
 def _opts(j):
     return {"backend": j.get("backend") or DEFAULT_BACKEND, "effort": j.get("effort", "medium"),
-            "thinking": bool(j.get("thinking", False))}
+            "thinking": bool(j.get("thinking", False)), "vision": bool(j.get("vision", True))}
 
 
 def _busy():
@@ -285,9 +412,11 @@ def api_generate():
 
 @app.post("/api/fix")
 def api_fix():
-    if S.last_run is None or S.last_run["error"] is None or not S.messages:
-        return jsonify({"error": "nothing to fix: generate and run a program first"}), 400
+    if S.last_run is None:
+        return jsonify({"error": "nothing to fix: run a program first"}), 400
     j = request.json
+    if S.last_run["error"] is None and not j.get("note", "").strip():
+        return jsonify({"error": "the run succeeded: type what you want changed"}), 400
     return jsonify(ok=True) if S.start("fix", lambda: S.fix(_opts(j), j.get("note", "").strip())) \
         else _busy()
 
@@ -298,6 +427,24 @@ def api_run():
         return jsonify({"error": "load a task first"}), 400
     j = request.json
     return jsonify(ok=True) if S.start("run", lambda: S.run(j["program"], j.get("tools", []))) else _busy()
+
+
+@app.post("/api/auto")
+def api_auto():
+    if S.robot is None:
+        return jsonify({"error": "load a task first"}), 400
+    j = request.json
+    instr = j.get("instruction", "").strip() or S.language
+    max_iters = max(1, min(int(j.get("max_iters", 5)), 30))
+    return jsonify(ok=True) if S.start("auto", lambda: S.auto_improve(instr, _opts(j), max_iters)) else _busy()
+
+
+@app.post("/api/auto/stop")
+def api_auto_stop():
+    if S.auto["active"]:
+        S.auto["stop"] = True
+        S.log("stop requested: finishing the current step ...")
+    return jsonify(ok=True)
 
 
 @app.get("/api/library")
@@ -352,7 +499,7 @@ def video(rel):
     p = (VIDEO_ROOT / rel).resolve()
     if VIDEO_ROOT.resolve() not in p.parents or not p.is_file():
         abort(404)
-    return send_file(p, mimetype="video/mp4", conditional=True)
+    return send_file(p, mimetype="image/png" if p.suffix == ".png" else "video/mp4", conditional=True)
 
 
 if __name__ == "__main__":

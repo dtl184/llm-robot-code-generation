@@ -32,6 +32,21 @@ import numpy as np  # noqa: E402
 OSC_POS_SCALE = 0.05
 OSC_ROT_SCALE = 0.5
 CAM_RES = 256
+# Primitives that move the robot: a keyframe is taken after each call (queries change nothing).
+MOTION_PRIMS = {"move_to", "move_by", "go_home", "open_gripper", "close_gripper", "grasp", "grasp_handle"}
+EVENT_PRIMS = {"grasp", "grasp_handle", "open_gripper", "close_gripper", "go_home"}
+MAX_KEYFRAMES = 400
+
+
+def _fmt_call(name, args, kwargs):
+    def f(v):
+        if isinstance(v, np.ndarray):
+            return "(" + ", ".join(f"{x:.2f}" for x in v.ravel()) + ")"
+        if isinstance(v, float):
+            return f"{v:.2f}"
+        return repr(v)
+    parts = [f(a) for a in args] + [f"{k}={f(v)}" for k, v in kwargs.items()]
+    return f"{name}({', '.join(parts)})"
 AUTHKEY = b"cap-libero"
 GEOM_BOX, GEOM_SPHERE, GEOM_CAPSULE, GEOM_ELLIPSOID, GEOM_CYLINDER, GEOM_MESH = 6, 2, 3, 4, 5, 7
 JNT_SLIDE, JNT_HINGE = 2, 3
@@ -39,6 +54,11 @@ JNT_SLIDE, JNT_HINGE = 2, 3
 
 class PrimitiveError(RuntimeError):
     pass
+
+
+class EpisodeOver(BaseException):
+    """Experiment harness only (see configure()): the episode's step budget is used up or the task's success
+    predicate holds. A BaseException so that `except Exception` in generated code cannot swallow it."""
 
 
 def primitive(fn):
@@ -101,12 +121,36 @@ class LiberoPrimitives:
         self._video = None
         self._episode = 0
         self._init_state = None
+        # Experiment-harness episode mode (off by default; set through configure()).
+        self.max_steps, self.stop_on_success, self.track_signals = None, False, False
+        self.done_reason, self.signals, self._settling, self.settle_steps = None, None, False, 10
         self.reset(record=False, snapshot=False)
 
+    def configure(self, init_index: int | None = None, max_steps: int | None = None,
+                  stop_on_success: bool | None = None, track_signals: bool | None = None) -> dict:
+        """Experiment harness: choose the official init state and the episode rules for the next reset()."""
+        if init_index is not None:
+            self.init_index = int(init_index)
+        if max_steps is not None:
+            self.max_steps = int(max_steps) if max_steps > 0 else None
+        if stop_on_success is not None:
+            self.stop_on_success = bool(stop_on_success)
+        if track_signals is not None:
+            self.track_signals = bool(track_signals)
+        return {"init_index": self.init_index, "max_steps": self.max_steps, "stop_on_success": self.stop_on_success}
+
+    def episode_info(self) -> dict:
+        """Experiment harness: environment-side record of the current episode."""
+        return {"policy_steps": self.steps - self.settle_steps, "done_reason": self.done_reason,
+                "success": bool(self.inner._check_success()),
+                "signals": self.signals.summary() if self.signals is not None else None,
+                "sim_state_after_settle": getattr(self, "_state_after_settle", None)}
+
     # ------------------------------------------------------------------ lifecycle
-    def reset(self, record: bool = True, snapshot: bool = True) -> dict:
+    def reset(self, record: bool = True, snapshot: bool = True, video_path: str | None = None) -> dict:
         """Restore the exact initial scene (same seed / init state every time); starts a new video episode."""
         self.close_video()
+        self.done_reason, self.signals = None, None
         self.env.seed(self.seed)
         self.obs = self.env.reset()
         if self.init_file:
@@ -134,12 +178,24 @@ class LiberoPrimitives:
         self.steps = 0
         p, _ = self._eef()
         self._target = (p.copy(), gripper_rotation(0.0, 0.0))
-        for _ in range(10):
+        self._settling = True
+        for _ in range(self.settle_steps):
             self._step(np.r_[np.zeros(6), -1.0])
+        self._settling = False
+        self._state_after_settle = [round(float(v), 6) for v in self.sim.get_state().flatten()[:64]]
+        if self.track_signals:
+            from episode_signals import EpisodeSignals
+
+            self.signals = EpisodeSignals(self.inner)
         self._q_home = self._arm_q()
         self._p_home = self._eef()[0]
         self.log = []
-        if self.video_dir is not None and record:
+        self.keyframes = []
+        self._add_keyframe("start")
+        if video_path and record:
+            Path(video_path).parent.mkdir(parents=True, exist_ok=True)
+            self._video = _H264Writer(Path(video_path), CAM_RES * 2, CAM_RES)
+        elif self.video_dir is not None and record:
             self._episode += 1
             self.video_dir.mkdir(parents=True, exist_ok=True)
             self._video = _H264Writer(self.video_dir / f"episode_{self._episode:03d}.mp4", CAM_RES * 2, CAM_RES)
@@ -164,12 +220,92 @@ class LiberoPrimitives:
                 np.array(self.sim.data.site_xmat[self.site]).reshape(3, 3))
 
     def _step(self, a):
+        if self.done_reason is not None and not self._settling:
+            raise EpisodeOver(self.done_reason)
         self.obs, _, _, _ = self.env.step(np.asarray(a, dtype=np.float64))
         self.steps += 1
         if self._video is not None:
             agent = self.obs["agentview_image"][::-1, ::-1]
             wrist = self.obs["robot0_eye_in_hand_image"][::-1, ::-1]
             self._video.write(np.concatenate([agent, wrist], axis=1))
+        if not self._settling and (self.max_steps or self.stop_on_success or self.signals is not None):
+            k = self.steps - self.settle_steps
+            ok = bool(self.inner._check_success())
+            if self.signals is not None:
+                self.signals.update(k, ok)
+            if self.stop_on_success and ok:
+                self.done_reason = "success"
+            elif self.max_steps and k >= self.max_steps:
+                self.done_reason = "timeout"
+            if self.done_reason is not None:
+                raise EpisodeOver(self.done_reason)
+
+    # ------------------------------------------------------------------ keyframes (visual feedback for the LLM)
+    def _frame(self):
+        agent = self.obs["agentview_image"][::-1, ::-1]
+        wrist = self.obs["robot0_eye_in_hand_image"][::-1, ::-1]
+        return np.ascontiguousarray(np.concatenate([agent, wrist], axis=1))
+
+    def _add_keyframe(self, caption, failed=False):
+        """Called after every motion primitive the program invokes (see serve())."""
+        self.keyframes.append({"n": len(self.keyframes), "caption": caption, "failed": failed,
+                               "event": caption.split("(")[0] in EVENT_PRIMS, "img": self._frame()})
+        if len(self.keyframes) > MAX_KEYFRAMES:  # bound memory on long closed-loop programs; keep the start
+            del self.keyframes[1]
+
+    def keyframes_image(self, max_frames: int = 8, cols: int = 2, scale: float = 1.0, path: str | None = None):
+        """Tile up to `max_frames` captioned keyframes (agent view | wrist view) into one PNG.
+
+        Always keeps the start and the last frames (where a failure shows); fills the rest with gripper events
+        (grasp, close/open gripper, ...) and evenly spaced motions. Returns {png (base64), width, height,
+        captions, total} or None if nothing was recorded."""
+        import base64
+
+        import cv2
+
+        K = self.keyframes
+        if not K:
+            return None
+        if len(K) <= max_frames:
+            chosen = list(range(len(K)))
+        else:
+            tail = list(range(len(K) - min(3, max_frames - 1), len(K)))
+            slots = max_frames - 1 - len(tail)
+            middle = list(range(1, tail[0]))
+            events = [i for i in middle if K[i]["event"]]
+            pick = (events if len(events) <= slots else
+                    [events[round(j * (len(events) - 1) / max(1, slots - 1))] for j in range(slots)])
+            rest = [i for i in middle if i not in pick]
+            need = slots - len(set(pick))
+            if need > 0 and rest:
+                pick += [rest[round(j * (len(rest) - 1) / max(1, need - 1))] for j in range(min(need, len(rest)))]
+            chosen = sorted({0, *pick, *tail})
+        band = 22
+        tiles = []
+        for i in chosen:
+            k = K[i]
+            img = cv2.cvtColor(k["img"], cv2.COLOR_RGB2BGR)
+            cap = f"{k['n']}. {k['caption']}" + ("  FAILED" if k["failed"] else "")
+            font, fs = cv2.FONT_HERSHEY_SIMPLEX, 0.45
+            while cv2.getTextSize(cap, font, fs, 1)[0][0] > img.shape[1] - 8 and len(cap) > 8:
+                cap = cap[:-4] + "..."
+            head = np.full((band, img.shape[1], 3), (40, 40, 170) if k["failed"] else (50, 50, 50), np.uint8)
+            cv2.putText(head, cap, (4, 15), font, fs, (255, 255, 255), 1, cv2.LINE_AA)
+            tiles.append(np.concatenate([head, img], axis=0))
+        while len(tiles) % cols:
+            tiles.append(np.zeros_like(tiles[0]))
+        rows = [np.concatenate(tiles[r:r + cols], axis=1) for r in range(0, len(tiles), cols)]
+        sheet = np.concatenate(rows, axis=0)
+        if scale != 1.0:
+            sheet = cv2.resize(sheet, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", sheet)
+        if path is None and self.video_dir is not None and self._episode:
+            path = str(self.video_dir / f"episode_{self._episode:03d}_keyframes.png")  # next to the episode video
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(buf.tobytes())
+        return {"png": base64.b64encode(buf.tobytes()).decode(), "width": int(sheet.shape[1]),
+                "height": int(sheet.shape[0]), "captions": [K[i]["caption"] for i in chosen], "total": len(K), "path": path}
 
     def _servo_action(self, target_p, target_R, max_trans=0.6, max_rot=0.3):
         p, R = self._eef()
@@ -426,8 +562,8 @@ class LiberoPrimitives:
             "type": "hinge" if m.jnt_type[j] == JNT_HINGE else "slide",
             "value": float(d.qpos[m.jnt_qposadr[j]]),
             "range": tuple(float(x) for x in m.jnt_range[j]),
-            "is_open": bool(st.is_open()),
-            "is_closed": bool(st.is_close()),
+            "is_open": _maybe(st.is_open),
+            "is_closed": _maybe(st.is_close),
             "axis": tuple(np.array(d.xaxis[j])),
             "anchor": np.array(d.xanchor[j]),
         }
@@ -867,7 +1003,7 @@ class LiberoPrimitives:
             lines.append("Articulated parts:")
             for p in parts:
                 j = self.get_joint(p)
-                lines.append(f"  {p}: {j['type']}, {'open' if j['is_open'] else 'closed' if j['is_closed'] else 'partly open'},"
+                lines.append(f"  {p}: {j['type']}, {'open' if j['is_open'] else 'closed' if j['is_closed'] else 'partly open' if j['is_open'] is not None else 'open/closed undefined'},"
                              f" opens toward {list(j['open_direction'])}"
                              f" (value {j['value']:.3f}, range {np.round(j['range'], 3).tolist()}),"
                              f" handle at {np.round(self.get_handle_pose(p), 3).tolist()}")
@@ -890,6 +1026,14 @@ class LiberoPrimitives:
             "object_positions": {n: [round(float(v), 3) for v in self.get_pose(n)] for n in self.inner.objects_dict},
             "last_actions": self.log[-6:],
         }
+
+
+def _maybe(fn):
+    """bool(fn()), or None where LIBERO does not define the state (e.g. multi-drawer cabinet body, stove knob)."""
+    try:
+        return bool(fn())
+    except NotImplementedError:
+        return None
 
 
 def _yaw_tilt(R):
@@ -948,8 +1092,9 @@ def from_wire(x):
 def serve(sim: LiberoPrimitives, port: int):
     prims = sim.describe()
     control = {"describe": sim.describe, "scene": sim.scene, "state": sim.state, "reset": sim.reset,
+               "configure": sim.configure, "episode_info": sim.episode_info,
                "language": lambda: sim.language,
-               "close_video": sim.close_video, "log": lambda: sim.log}
+               "close_video": sim.close_video, "log": lambda: sim.log, "keyframes": sim.keyframes_image}
     with Listener(("127.0.0.1", port), authkey=AUTHKEY) as listener:
         print(f"[libero_server] ready on 127.0.0.1:{port}  task: {sim.language!r}", flush=True)
         while True:
@@ -973,9 +1118,13 @@ def serve(sim: LiberoPrimitives, port: int):
                             resp = {"ok": to_wire(fn(*args, **kwargs))}
                         except PrimitiveError as e:
                             resp = {"error": "PrimitiveError", "message": str(e)}
+                        except EpisodeOver as e:
+                            resp = {"error": "EpisodeOver", "message": str(e)}
                         except Exception as e:  # noqa: BLE001
                             resp = {"error": type(e).__name__, "message": str(e),
                                     "traceback": traceback.format_exc(limit=4)}
+                        if name in MOTION_PRIMS:
+                            sim._add_keyframe(_fmt_call(name, args, kwargs), failed="error" in resp)
                     conn.send_bytes(json.dumps(resp).encode())
             finally:
                 conn.close()

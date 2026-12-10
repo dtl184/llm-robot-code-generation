@@ -116,6 +116,12 @@
     <div class="row">
       <div class="grow"><button id="genBtn" class="primary" style="width:100%">Generate program</button></div>
     </div>
+    <div class="row" style="align-items:center">
+      <div class="grow"><button id="autoBtn" class="go" style="width:100%" title="generate, run, let the model judge the video keyframes, fix, and repeat until the model judges the prompt satisfied">⟳ Auto-improve until satisfied</button></div>
+      <label class="hint" for="maxIters" style="margin:0">max runs</label>
+      <input id="maxIters" type="number" min="1" max="30" value="5" style="width:4em">
+      <button id="stopBtn" class="small" style="display:none">■ Stop</button>
+    </div>
     <details id="keyDetails">
       <summary class="hint" style="cursor:pointer">Anthropic API key (Claude only)</summary>
       <div style="margin-top:6px">
@@ -164,9 +170,14 @@
       <div class="row"><a id="videoLink" class="hint" href="#" download>download mp4</a></div>
     </div>
     <div id="fixWrap" style="display:none">
-      <label for="fixNote">Ask the model to fix it (sends the code that ran and the error)</label>
-      <textarea id="fixNote" rows="2" placeholder="optional note, e.g. 'the door hits the mug — move it first'"></textarea>
+      <label for="fixNote">Ask the model to fix or change it (sends your prompt, the code that ran, the result and keyframes of the run)</label>
+      <textarea id="fixNote" rows="3" placeholder="e.g. 'the door hits the mug — move it first', or 'lift the mug higher before moving it'"></textarea>
+      <label class="hint" style="display:flex;gap:4px;align-items:center;margin-top:4px"><input id="sendFrames" type="checkbox" checked> include keyframes of the run</label>
       <div class="row" style="margin-top:6px"><button id="fixBtn" class="primary">Ask the model to fix</button></div>
+    </div>
+    <div id="autoWrap" style="display:none">
+      <label>Auto-improve <span id="autoStatus" class="hint"></span></label>
+      <div id="verdicts" style="display:flex;flex-direction:column;gap:4px"></div>
     </div>
     <div>
       <label>Log</label>
@@ -177,7 +188,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let logSince = 0, jobId = null, lastJobState = null, tasks = [];
+let logSince = 0, jobId = null, lastJobState = null, tasks = [], seenAttemptRev = null, seenRunRev = null;
 
 function esc(s) { return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 
@@ -291,7 +302,24 @@ function renderResult(run) {
     if (!$('video').src.includes(run.video)) { $('video').src = src; }
     $('videoLink').href = run.video;
   }
-  $('fixWrap').style.display = ok ? 'none' : '';
+  $('fixWrap').style.display = '';
+  $('fixBtn').textContent = ok ? 'Ask the model to change it' : 'Ask the model to fix';
+  $('fixNote').placeholder = ok ? "what should change? e.g. 'lift the mug higher before moving it'"
+                                : "optional, e.g. 'the door hits the mug — move it first'";
+}
+
+function renderAuto(au, busy) {
+  if (!au || (!au.active && !au.verdicts.length && au.result === null)) return;
+  $('autoWrap').style.display = '';
+  const res = {satisfied: '✅ judged satisfied', limit: '⚠ hit the run limit', stopped: '■ stopped', error: '❌ ended with an error'};
+  $('autoStatus').textContent = au.active ? `— run ${au.iteration}/${au.max}${au.stop ? ' (stopping…)' : ''}`
+                                         : `— ${res[au.result] || ''}`;
+  $('verdicts').innerHTML = au.verdicts.map(v => `<div class="result ${v.satisfied ? 'ok' : 'bad'}" style="padding:6px">
+      <div><b>run ${v.iteration}</b> ${v.satisfied ? '✅ satisfied' : '❌ not satisfied'} — ${esc(v.reason)}
+      ${v.video ? ` · <a href="#" class="hint" data-video="${esc(v.video)}">video</a>` : ''}</div>
+      ${v.feedback ? `<div class="hint" style="margin-top:2px">feedback: ${esc(v.feedback)}</div>` : ''}</div>`).join('');
+  for (const a of $('verdicts').querySelectorAll('a[data-video]'))
+    a.onclick = (e) => { e.preventDefault(); $('videoWrap').style.display = ''; $('video').src = a.dataset.video; $('videoLink').href = a.dataset.video; };
 }
 
 async function poll() {
@@ -316,8 +344,12 @@ async function poll() {
 
   for (const b of ['loadBtn', 'seedBtn', 'exampleBtn', 'clearBtn']) $(b).disabled = busy;
   $('genBtn').disabled = busy || !st.loaded;
+  $('autoBtn').disabled = busy || !st.loaded;
+  $('stopBtn').style.display = st.auto.active ? '' : 'none';
+  $('stopBtn').disabled = st.auto.stop;
+  renderAuto(st.auto, busy);
   $('runBtn').disabled = busy || !st.loaded;
-  $('fixBtn').disabled = busy || !st.turns;
+  $('fixBtn').disabled = busy || !st.last_run;
   $('turns').textContent = st.turns ? `conversation: ${st.turns} model response(s)` : '';
 
   if (st.loaded) {
@@ -330,11 +362,14 @@ async function poll() {
     if (j.state === 'error') appendLog(`! ${j.error}`, 'bad');
     if (st.attempt && !$('program').value) setProgram(st.attempt);
     if (st.last_run) renderResult(st.last_run);
+  } else {  // a new program or a new run arrived (also in the middle of an auto-improve job)
+    if (st.attempt_rev !== seenAttemptRev && st.attempt) setProgram(st.attempt);
+    if (st.run_rev !== seenRunRev && st.last_run) renderResult(st.last_run);
   }
+  seenAttemptRev = st.attempt_rev; seenRunRev = st.run_rev;
   if (lastJobState === 'running' && !busy) {
     if (j.state === 'error') appendLog(`! ${j.error}`, 'bad');
-    if ((j.kind === 'generate' || j.kind === 'fix') && st.attempt && j.state === 'done') setProgram(st.attempt);
-    if (j.kind === 'run') { renderResult(st.last_run); loadLibrary(); }
+    if (j.kind === 'run' || j.kind === 'auto') loadLibrary();
   }
   lastJobState = j.state;
   setTimeout(poll, busy ? 700 : 2000);
@@ -349,6 +384,7 @@ function clearPage() {
   $('fixNote').value = '';
   $('result').innerHTML = '<div class="empty">No run yet.</div>';
   $('fixWrap').style.display = 'none';
+  $('autoWrap').style.display = 'none'; $('verdicts').innerHTML = '';
   $('videoWrap').style.display = 'none';
   $('video').removeAttribute('src'); $('video').load();
 }
@@ -372,7 +408,12 @@ $('runBtn').onclick = () => {
   if (!$('program').value.trim()) { appendLog('! the program is empty', 'bad'); return; }
   api('/api/run', {program: $('program').value, tools: currentTools()});
 };
-$('fixBtn').onclick = () => api('/api/fix', {...llmOpts(), note: $('fixNote').value});
+$('autoBtn').onclick = () => {
+  $('verdicts').innerHTML = '';
+  api('/api/auto', {instruction: $('instruction').value, max_iters: +$('maxIters').value || 5, ...llmOpts(), vision: $('sendFrames').checked});
+};
+$('stopBtn').onclick = () => api('/api/auto/stop', {});
+$('fixBtn').onclick = () => api('/api/fix', {...llmOpts(), note: $('fixNote').value, vision: $('sendFrames').checked});
 $('keyBtn').onclick = async () => { await api('/api/key', {api_key: $('apiKey').value}); $('apiKey').value = ''; appendLog('API key set for this session', 'hl'); };
 $('seedBtn').onclick = async () => { const r = await api('/api/library/seed', {}); appendLog('added to library: ' + r.saved.join(', '), 'hl'); loadLibrary(); };
 $('saveToolsBtn').onclick = async () => { const r = await api('/api/library/save', {tools: currentTools()}); appendLog('saved to library: ' + r.saved.join(', '), 'hl'); loadLibrary(); };

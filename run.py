@@ -44,6 +44,8 @@ def main():
     ap.add_argument("--attempts", type=int, default=3)
     ap.add_argument("--llm", choices=["qwen", "claude"], default=None,
                     help="planner model; default from llm_config.json (qwen if configured)")
+    ap.add_argument("--no-vision", action="store_true",
+                    help="don't send keyframe images of failed runs back to the model")
     ap.add_argument("--thinking", action="store_true", help="Qwen: enable thinking (slower, uses context)")
     ap.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"],
                     help="Claude only")
@@ -56,7 +58,7 @@ def main():
     if not args.bddl:
         if not args.instruction:
             ap.error("give an instruction (or --bddl for a LIBERO task)")
-        planner = Planner(ToolLibrary(args.library or ROOT / "tool_library"), llm=llm)
+        planner = Planner(ToolLibrary(args.library or ROOT / "tool_library"), llm=llm, vision=not args.no_vision)
         result = planner.solve(args.instruction, make_env=MockKitchen,
                                success_fn=MOCK_CHECKS.get(args.instruction.strip().lower()),
                                max_attempts=args.attempts, commit_tools=not args.no_commit)
@@ -80,7 +82,7 @@ def main():
     try:
         instruction = args.instruction or robot.language
         print(f"TASK: {instruction}\n\nSCENE:\n{robot.scene_description()}\n")
-        planner = Planner(library, llm=llm)
+        planner = Planner(library, llm=llm, vision=not args.no_vision)
         result = planner.solve(instruction, make_env=robot.reset,
                                success_fn=lambda env: env.state()["success"],
                                max_attempts=args.attempts, commit_tools=not args.no_commit)
