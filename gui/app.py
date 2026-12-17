@@ -59,6 +59,7 @@ class Session:
         self.robot = None
         self.bddl = None
         self.scene = ""
+        self.scene_image: dict | None = None    # the initial scene as an image (sent instead of coordinates)
         self.language = ""
         self.api_key = None          # only ever held in memory
         self.key_rejected = False
@@ -128,8 +129,9 @@ class Session:
         self.log(f"starting LIBERO for {Path(bddl).name} (takes ~20 s) ...")
         video_dir = VIDEO_ROOT / Path(bddl).stem
         self.robot = LiberoRobot(bddl, port=SIM_PORT, video_dir=str(video_dir), verbose=False, on_line=self.log)
-        self.bddl, self.language = bddl, self.robot.language
-        self.scene = self.robot.scene_description()
+        self.scene = self.robot.scene_description(positions=False)
+        self.scene_image = self.robot.scene_image(path=str(video_dir / "scene.png"))
+        self.bddl, self.language = bddl, self.robot.language  # last: the page refreshes the scene when bddl changes
         self.messages, self.attempt, self.last_run = [], None, None
         self.log("ready")
 
@@ -143,7 +145,7 @@ class Session:
             if key not in self._llms:  # reuse: creating one queries the server for its model
                 self._llms[key] = make_llm("qwen", thinking=key[1])
             llm = self._llms[key]
-        return Planner(ToolLibrary(LIBRARY_DIR), llm=llm)
+        return Planner(ToolLibrary(LIBRARY_DIR), llm=llm, scene_image=True)
 
     def _ask(self, planner):
         self.log(f"asking {planner.llm.label} ...")
@@ -169,7 +171,8 @@ class Session:
     def generate(self, instruction, opts):
         self.instruction = instruction
         planner = self.planner(opts)
-        self.messages = [{"role": "user", "content": planner._user_prompt(self.robot, instruction)}]
+        self.messages = [{"role": "user", "content": planner.user_message(self.robot, instruction,
+                                                                          self.scene_image, self.scene)}]
         self.last_run, self._carry = None, None
         self._ask(planner)
 
@@ -180,7 +183,8 @@ class Session:
             self.instruction = getattr(self, "instruction", "") or self.language
             planner = self.planner(opts)
             self.messages = [
-                {"role": "user", "content": planner._user_prompt(self.robot, self.instruction)},
+                {"role": "user", "content": planner.user_message(self.robot, self.instruction,
+                                                                 self.scene_image, self.scene)},
                 {"role": "assistant", "content": json.dumps({"plan": "", "program": run["program"], "new_tools": [
                     {"name": t["name"], "description": t.get("description", ""), "code": t["code"]}
                     for t in run["tools"]]})}]
@@ -349,6 +353,8 @@ def api_status():
         "job": {**{k: v for k, v in S.job.items() if k != "log"}, "log": S.job["log"][since:],
                 "log_len": len(S.job["log"])},
         "loaded": S.robot is not None, "bddl": S.bddl, "language": S.language, "scene": S.scene,
+        "scene_image": None if not (S.scene_image and S.scene_image.get("path")) else
+        "/video/" + str(Path(S.scene_image["path"]).relative_to(VIDEO_ROOT)) + f"?v={S.job['id']}",
         "default_backend": DEFAULT_BACKEND,
         "has_key": bool(S.api_key or os.environ.get("ANTHROPIC_API_KEY")), "key_rejected": S.key_rejected,
         "key_source": "pasted in GUI" if S.api_key else ("ANTHROPIC_API_KEY" if os.environ.get("ANTHROPIC_API_KEY") else None),

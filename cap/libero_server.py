@@ -192,6 +192,7 @@ class LiberoPrimitives:
         self.log = []
         self.keyframes = []
         self._add_keyframe("start")
+        self._scene_frame = self.keyframes[0]["img"]  # the initial scene, for scene_image()
         if video_path and record:
             Path(video_path).parent.mkdir(parents=True, exist_ok=True)
             self._video = _H264Writer(Path(video_path), CAM_RES * 2, CAM_RES)
@@ -306,6 +307,23 @@ class LiberoPrimitives:
             Path(path).write_bytes(buf.tobytes())
         return {"png": base64.b64encode(buf.tobytes()).decode(), "width": int(sheet.shape[1]),
                 "height": int(sheet.shape[0]), "captions": [K[i]["caption"] for i in chosen], "total": len(K), "path": path}
+
+    def scene_image(self, scale: float = 1.0, path: str | None = None) -> dict:
+        """The initial scene (as of the last reset) as one PNG: third-person view | wrist view, the same layout as
+        the video and keyframes. Returns {png (base64), width, height, path}."""
+        import base64
+
+        import cv2
+
+        img = cv2.cvtColor(self._scene_frame, cv2.COLOR_RGB2BGR)
+        if scale != 1.0:
+            img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", img)
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(buf.tobytes())
+        return {"png": base64.b64encode(buf.tobytes()).decode(), "width": int(img.shape[1]),
+                "height": int(img.shape[0]), "path": path}
 
     def _servo_action(self, target_p, target_R, max_trans=0.6, max_rot=0.3):
         p, R = self._eef()
@@ -985,7 +1003,23 @@ class LiberoPrimitives:
                 prims[name] = {"signature": sig, "doc": inspect.getdoc(fn) or ""}
         return prims
 
-    def scene(self) -> str:
+    def scene(self, positions: bool = True) -> str:
+        """The scene as text. positions=False leaves out every ground-truth position, size and direction (names,
+        joint types and open/closed states only): use it together with scene_image()."""
+        if not positions:
+            lines = ["Robot: Franka Panda at the table edge, facing +x (world frame: +x away from the robot, "
+                     "+y to the robot's left, +z up).",
+                     "Objects: " + ", ".join(self.get_object_names()),
+                     "Fixtures: " + ", ".join(n for n in self.get_fixture_names() if "table" not in n)]
+            parts = self.get_articulated_parts()
+            if parts:
+                lines.append("Articulated parts:")
+                for p in parts:
+                    j = self.get_joint(p)
+                    lines.append(f"  {p}: {j['type']}, " + ("open" if j["is_open"] else "closed" if j["is_closed"]
+                                 else "partly open" if j["is_open"] is not None else "open/closed undefined"))
+            lines.append("Regions: " + ", ".join(self.get_region_names()))
+            return "\n".join(lines)
         lines = [f"Robot: Franka Panda at the table edge, around x=-0.6, facing +x. +y is the robot's left. "
                  f"Table top is at z~{self._table_z():.3f}. Gripper starts at {np.round(self._eef()[0], 3).tolist()}.",
                  "Objects:"]
@@ -1094,7 +1128,8 @@ def serve(sim: LiberoPrimitives, port: int):
     control = {"describe": sim.describe, "scene": sim.scene, "state": sim.state, "reset": sim.reset,
                "configure": sim.configure, "episode_info": sim.episode_info,
                "language": lambda: sim.language,
-               "close_video": sim.close_video, "log": lambda: sim.log, "keyframes": sim.keyframes_image}
+               "close_video": sim.close_video, "log": lambda: sim.log, "keyframes": sim.keyframes_image,
+               "scene_image": sim.scene_image}
     with Listener(("127.0.0.1", port), authkey=AUTHKEY) as listener:
         print(f"[libero_server] ready on 127.0.0.1:{port}  task: {sim.language!r}", flush=True)
         while True:

@@ -15,7 +15,8 @@ SYSTEM = """You write Python robot programs by composing a fixed set of primitiv
 You are given:
 - PRIMITIVES: the only low-level robot functions that exist.
 - TOOL LIBRARY: higher-level functions previously composed from primitives. Reuse them.
-- A scene description and a natural-language instruction.
+- A scene description and a natural-language instruction. The scene may come as an image instead of
+  coordinates: then find positions at run time with the perception primitives (get_pose, get_bbox, ...).
 
 Respond with:
 - plan: a short numbered plan of the steps.
@@ -121,10 +122,13 @@ class Planner:
     (`client`/`model`/`effort` build a ClaudeLLM, for backwards compatibility.)"""
 
     def __init__(self, library: ToolLibrary, client=None, model: str = MODEL, effort: str = "medium", llm=None,
-                 vision: bool = True, max_frames: int = 8):
-        """vision: attach captioned keyframes of a failed run (if the robot records them) to the feedback."""
+                 vision: bool = True, max_frames: int = 8, scene_image: bool = False):
+        """vision: attach captioned keyframes of a failed run (if the robot records them) to the feedback.
+        scene_image: describe the scene to the model with an image of it plus a text without ground-truth
+        positions (needs a robot with scene_image(), e.g. LiberoRobot), instead of a text with coordinates."""
         self.library = library
         self.vision, self.max_frames = vision, max_frames
+        self.scene_image = scene_image
         self._llm = llm
         self._claude_args = dict(client=client, model=model, effort=effort)
         self.model, self.effort = model, effort
@@ -151,16 +155,39 @@ class Planner:
         return {"satisfied": bool(data["satisfied"]), "reason": str(data.get("reason", "")).strip(),
                 "feedback": str(data.get("feedback", "")).strip()}
 
-    def _user_prompt(self, env: RobotAPI, instruction: str) -> str:
+    def _uses_image(self, env: RobotAPI) -> bool:
+        return self.scene_image and hasattr(env, "scene_image")
+
+    def _user_prompt(self, env: RobotAPI, instruction: str, scene: str | None = None) -> str:
+        """scene: the scene text to use (default: env's current one)."""
+        if scene is None:
+            scene = env.scene_description(positions=False) if self._uses_image(env) else env.scene_description()
         return (
             f"PRIMITIVES:\n{env.describe_primitives()}\n\n"
             f"Also available: class Pose(x, y, z) (a 3-vector: supports p + q, p - q, p * k, -p, p[i], "
             f"x, y, z = p, .x/.y/.z, .offset(dx=0, dy=0, dz=0), .dist(other), .norm()); "
             f"`math` (sin, cos, atan2, pi, ...); exception PrimitiveError.\n\n"
             f"TOOL LIBRARY:\n{self.library.describe()}\n\n"
-            f"SCENE: {env.scene_description()}\n\n"
+            f"SCENE: {scene}\n\n"
             f"INSTRUCTION: {instruction}"
         )
+
+    def user_message(self, env: RobotAPI, instruction: str, image: dict | None = None, scene: str | None = None):
+        """Content of the first user message: the prompt text, plus an image of the scene if scene_image is on.
+        `image`, `scene`: a scene_image() result and scene text to reuse (default: fetched from env)."""
+        text = self._user_prompt(env, instruction, scene)
+        if not self._uses_image(env):
+            return text
+        image = image or env.scene_image()
+        small = env.scene_image(scale=0.6)
+        intro = ("The attached image shows the scene as it is now, before the program runs: the third-person "
+                 "camera (left half: looking back at the robot from across the table; the robot is at the top, "
+                 "world +x points down the image and +y to the image's left) and the wrist camera (right half). "
+                 "No coordinates are given: use the image to understand the layout, and get positions in the "
+                 "program with get_pose / get_bbox / get_region / get_handle_pose.\n\n")
+        return [{"type": "text", "text": intro + text},
+                image_part(image["png"], image["width"], image["height"], "image of the scene",
+                           [{k: small[k] for k in ("png", "width", "height")}])]
 
     def keyframes(self, env: RobotAPI) -> dict | None:
         """Keyframes of the run just executed on `env` (None if disabled or unsupported)."""
@@ -231,7 +258,7 @@ class Planner:
         With a real robot, run `solve` against a simulator first and replay the final program
         on hardware, since a failed attempt leaves the world partially changed."""
         env = make_env()
-        messages = [{"role": "user", "content": self._user_prompt(env, instruction)}]
+        messages = [{"role": "user", "content": self.user_message(env, instruction)}]
         result = Result(success=False)
 
         for i in range(1, max_attempts + 1):

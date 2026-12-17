@@ -123,8 +123,13 @@ class LiberoRobot(RobotAPI):
     def describe_primitives(self) -> str:
         return "\n\n".join(f"def {n}{s['signature']}:\n    \"\"\"{s['doc']}\"\"\"" for n, s in sorted(self._spec.items()))
 
-    def scene_description(self) -> str:
-        return self._call("scene")
+    def scene_description(self, positions: bool = True) -> str:
+        """positions=False: names and open/closed states only, no ground-truth positions (pair with scene_image)."""
+        return self._call("scene", positions=positions)
+
+    def scene_image(self, scale: float = 1.0, path: str | None = None) -> dict:
+        """The initial scene (as of the last reset): third-person | wrist view as one PNG (base64 in 'png')."""
+        return self._call("scene_image", scale=scale, path=path)
 
     def state(self) -> dict:
         return self._call("state")

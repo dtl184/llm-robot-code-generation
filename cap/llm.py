@@ -155,11 +155,14 @@ class OpenAICompatLLM:
         return int(img["width"] * img["height"] / 1024 * 1.1) + 32
 
     def _fit(self, system, messages):
-        """Returns (messages for the API, prompt tokens, room for the answer). Only the newest message keeps its
-        image (the server accepts one per prompt). The image is sent at the largest size that still leaves room
-        for a full answer (about as long as the previous one), or dropped."""
+        """Returns (messages for the API, prompt tokens, room for the answer). Only one image is sent (the server
+        accepts one per prompt): the newest message's, or else the first message's (an image of the scene). The
+        image is sent at the largest size that still leaves room for a full answer (about as long as the previous
+        one), or dropped."""
         self.last_note = None
-        image = messages[-1]["content"] if messages and _has_image(messages[-1]["content"]) else None
+        at = (len(messages) - 1 if messages and _has_image(messages[-1]["content"]) else
+              0 if messages and _has_image(messages[0]["content"]) else None)
+        image = messages[at]["content"] if at is not None else None
         msgs = [{"role": "system", "content": system}] + [
             {"role": m["role"], "content": _text(m["content"])} for m in messages]
         img = next((b for b in image if b.get("type") == "image"), None) if image else None
@@ -175,11 +178,11 @@ class OpenAICompatLLM:
         n_text = self._count(msgs)
         chosen = next((v for v in variants if self.max_len - n_text - self._image_tokens(v) - 32 >= need), None)
         if img is not None and chosen is None:
-            self.last_note = (f"keyframe image dropped: with it the answer would have under {need} tokens "
+            self.last_note = (f"{img.get('caption') or 'image'} dropped: with it the answer would have under {need} tokens "
                               f"(prompt text is {n_text} of {self.max_len})")
             image = None
         elif img is not None and chosen is not img:
-            self.last_note = f"keyframe image sent at reduced size ({chosen['width']}x{chosen['height']}) to fit"
+            self.last_note = f"{img.get('caption') or 'image'} sent at reduced size ({chosen['width']}x{chosen['height']}) to fit"
         n = n_text + (self._image_tokens(chosen) if image is not None else 0)
         room = self.max_len - n - 32
         if room < 1500:
@@ -187,7 +190,8 @@ class OpenAICompatLLM:
                            f"leaves only {room} for the answer. Delete unused tools from the library or shorten the "
                            f"instruction.")
         if image is not None:
-            msgs[-1]["content"] = [
+            # the newest message is msgs[-1]; the first is msgs[1] (after the system message, never dropped)
+            msgs[-1 if at == len(messages) - 1 else 1]["content"] = [
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," + chosen["png"]}}
                 if b.get("type") == "image" else {"type": "text", "text": b["text"]} for b in image]
         return msgs, n, room

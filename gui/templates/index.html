@@ -90,7 +90,8 @@
     </div>
     <div>
       <label>What the model sees about the scene</label>
-      <pre class="scene" id="scene"><span class="muted">Load a scene to see objects, fixtures and regions.</span></pre>
+      <img id="sceneImg" alt="image of the scene sent to the model" style="display:none;width:100%;border:1px solid var(--line);border-radius:7px;margin-bottom:6px">
+      <pre class="scene" id="scene"><span class="muted">Load a scene to see its image, objects, fixtures and regions.</span></pre>
     </div>
 
     <h2 style="margin-top:6px">2 · Prompt</h2>
@@ -355,6 +356,8 @@ async function poll() {
   if (st.loaded) {
     if ($('scene').dataset.bddl !== st.bddl) {
       $('scene').textContent = st.scene; $('scene').dataset.bddl = st.bddl;
+      if (st.scene_image) { $('sceneImg').src = st.scene_image; $('sceneImg').style.display = ''; }
+      else $('sceneImg').style.display = 'none';
       $('instruction').placeholder = st.language;
     }
   }
